@@ -11,9 +11,13 @@ from .config import settings
 
 TOLL_CONCEPT = "PEAJES EN EFECTIVOS"
 ELECTRONIC_TOLL = "PEAJE ELECTRONICO"
-SAP_COLUMNS = ["cuenta_mayor", "texto", "dh", "valor", "saldo_sap", "diferencia",
+SAP_COLUMNS = ["cuenta_mayor", "texto", "dh", "valor", "saldo_sap", "diferencia", "pedir",
                "col_h", "indicador", "col_j", "centro_costo", "cuenta_fija", "tercero"]
-REGISTRO_COLUMNS = [c for c in SAP_COLUMNS if c not in ("saldo_sap", "diferencia")]
+REGISTRO_COLUMNS = [c for c in SAP_COLUMNS if c not in ("saldo_sap", "diferencia", "pedir")]
+BD_COLUMNS = ["manifiesto", "gasto_total", "tercero", "fecha_legalizacion", "codigo_legalizacion",
+              "placa", "centro_costo"]
+CADI_COLUMNS = ["emisor", "receptor", "pospre", "importe", "observacion",
+                "tercero_cc", "valor_cc", "saldo_cc", "diferencia_cc"]
 FV50_BATCH = 4
 
 
@@ -86,7 +90,6 @@ class LegalizationResult:
         return {
             "BD gastos": self.travel.bd, "SAP1": self.travel.sap,
             "BD peajes": self.tolls.bd, "SAP2": self.tolls.sap,
-            "DIFERENCIAS": pd.concat([self.travel.diferencias, self.tolls.diferencias], ignore_index=True),
             "CADI": pd.concat([self.travel.cadi, self.tolls.cadi], ignore_index=True),
             "REGISTRO": pd.concat([self.travel.registro, self.tolls.registro], ignore_index=True),
             "ALERTAS": pd.DataFrame({"alerta": self.travel.alerts + self.tolls.alerts}),
@@ -100,25 +103,40 @@ def _prepare(raw: pd.DataFrame) -> pd.DataFrame:
     df["gasto"] = pd.to_numeric(df["Gasto"], errors="coerce").fillna(0)
     df["placa"] = df["placa_sap"].map(_plate)
     df["tercero"] = df["Tercero"].map(lambda s: " ".join(str(s).split()))
+    df["manifiesto"] = df["Manifiesto"].map(_manifest)
+    df["codigo_legalizacion"] = df["Legvia codigo"].astype(str).str.strip()
+    df["fecha_legalizacion"] = pd.to_datetime(df["Fecha"], errors="coerce").dt.date
     return df
 
 
+def _manifest(value) -> str:
+    """'0101220627' -> '101220627' (same as the accounting Excel); blanks stay blank."""
+    text = str(value).strip().split(".")[0]
+    return "" if text.lower() in ("", "nan", "none") else (text.lstrip("0") or "0")
+
+
 def _build_bd(df: pd.DataFrame, cc_map: dict[str, str]) -> tuple[pd.DataFrame, list[str]]:
-    bd = (df.groupby(["placa", "tercero"], as_index=False)["gasto"].sum()
-            .rename(columns={"placa": "vehiculo", "gasto": "total_gasto"}))
-    bd = bd[bd["total_gasto"] > 0]
-    bd["centro_costo"] = bd["vehiculo"].map(cc_map)
-    alerts = [f"Placa {p} sin centro de costo ({t}: {v:,.0f})"
-              for p, t, v in bd.loc[bd["centro_costo"].isna(), ["vehiculo", "tercero", "total_gasto"]].values]
-    return bd.sort_values(["centro_costo", "tercero"], na_position="last").reset_index(drop=True), alerts
+    """One row per legalization (manifest, code, date), as in the accounting Excel."""
+    keys = ["codigo_legalizacion", "manifiesto", "tercero", "fecha_legalizacion", "placa"]
+    bd = (df.groupby(keys, as_index=False, dropna=False)["gasto"].sum()
+            .rename(columns={"gasto": "gasto_total"}))
+    bd = bd[bd["gasto_total"] > 0]
+    bd["centro_costo"] = bd["placa"].map(cc_map)
+    missing = bd[bd["centro_costo"].isna()].groupby(["placa", "tercero"])["gasto_total"].sum()
+    alerts = [f"Placa {p} sin centro de costo ({t}: {v:,.0f})" for (p, t), v in missing.items()]
+    bd = bd.sort_values(["fecha_legalizacion", "codigo_legalizacion"]).reset_index(drop=True)
+    return bd[BD_COLUMNS], alerts
 
 
 def _build_sap(bd: pd.DataFrame, gl: str, balances: dict[str, float]) -> tuple[pd.DataFrame, list[str]]:
-    ok = bd.dropna(subset=["centro_costo"])
+    """Sum per plate + third party (pivot of the accounting Excel)."""
+    ok = (bd.dropna(subset=["centro_costo"])
+            .groupby(["placa", "tercero", "centro_costo"], as_index=False)["gasto_total"].sum()
+            .sort_values(["centro_costo", "tercero"]))
     sap = pd.DataFrame({
-        "cuenta_mayor": gl, "texto": "", "dh": "", "valor": ok["total_gasto"].round(0).astype("int64"),
+        "cuenta_mayor": gl, "texto": "", "dh": "", "valor": ok["gasto_total"].round(0).astype("int64"),
         "saldo_sap": ok["centro_costo"].map(lambda c: balances.get(c, 0.0)),
-        "col_h": "", "indicador": settings.sap_indicator, "col_j": "",
+        "pedir": "", "col_h": "", "indicador": settings.sap_indicator, "col_j": "",
         "centro_costo": ok["centro_costo"], "cuenta_fija": settings.sap_fixed_account, "tercero": ok["tercero"],
     })
     sap["diferencia"] = sap["saldo_sap"] - sap["valor"]
@@ -129,7 +147,11 @@ def _build_sap(bd: pd.DataFrame, gl: str, balances: dict[str, float]) -> tuple[p
 
 def _build_cadi(sap: pd.DataFrame, balances: dict[str, float], pospre: str, observacion: str,
                 donor_pool: set[str]) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    """Deficit per CC (all its rows) is covered by donors' surplus (balance - own expense)."""
+    """Deficit per CC (all its rows) is covered by donors' surplus (balance - own expense).
+
+    Each CADI row also carries the receiver's difference (tercero, valor, saldo, diferencia);
+    a deficit no donor can cover still gets a row with an empty emisor.
+    """
     need = sap.groupby("centro_costo")["valor"].sum()
     deficits = {cc: need[cc] - balances.get(cc, 0) for cc in need.index if need[cc] > balances.get(cc, 0)}
     surplus = {cc: balances[cc] - need.get(cc, 0) for cc in donor_pool & set(balances)
@@ -137,6 +159,11 @@ def _build_cadi(sap: pd.DataFrame, balances: dict[str, float], pospre: str, obse
 
     diff = sap[sap["centro_costo"].isin(deficits)].copy()
     diff["faltante_cc"] = diff["centro_costo"].map(deficits)
+
+    def receiver_info(cc: str) -> dict:
+        terceros = sap.loc[sap["centro_costo"] == cc, "tercero"].unique()
+        return {"tercero_cc": " / ".join(terceros), "valor_cc": int(need[cc]),
+                "saldo_cc": balances.get(cc, 0.0), "diferencia_cc": balances.get(cc, 0.0) - need[cc]}
 
     rows, alerts = [], []
     for receiver, amount in sorted(deficits.items(), key=lambda x: -x[1]):
@@ -152,12 +179,16 @@ def _build_cadi(sap: pd.DataFrame, balances: dict[str, float], pospre: str, obse
             if take <= 0:
                 continue
             rows.append({"emisor": donor, "receptor": receiver, "pospre": pospre,
-                         "importe": int(round(take)), "observacion": observacion})
+                         "importe": int(round(take)), "observacion": observacion, **receiver_info(receiver)})
             surplus[donor] -= take
             remaining -= take
         if remaining > 0:
+            rows.append({"emisor": "", "receptor": receiver, "pospre": pospre, "importe": None,
+                         "observacion": f"{observacion} - SIN EMISOR: faltan {remaining:,.0f}",
+                         **receiver_info(receiver)})
             alerts.append(f"CC {receiver}: no hay saldo para cubrir {remaining:,.0f} ({observacion})")
-    cadi = pd.DataFrame(rows, columns=["emisor", "receptor", "pospre", "importe", "observacion"])
+    cadi = pd.DataFrame(rows, columns=CADI_COLUMNS)
+    cadi["importe"] = cadi["importe"].astype("Int64")
     return diff.reset_index(drop=True), cadi, alerts
 
 
@@ -182,7 +213,7 @@ def build(raw: pd.DataFrame, cc_map: dict[str, str], balances: dict[str, dict[st
     s = settings
     return LegalizationResult(
         travel=_account("Gastos de viaje", travel, cc_map, s.gl_travel, s.pospre_travel,
-                        "GASTOS DE VIAJES", balances["travel"]),
+                        "GASTOS DE VIAJE", balances["travel"]),
         tolls=_account("Peajes en efectivo", tolls, cc_map, s.gl_tolls, s.pospre_tolls,
                        "PEAJES EN EFECTIVO", balances["tolls"]),
         source_rows=len(df),

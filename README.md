@@ -15,10 +15,9 @@ Asignación Conductores  ──────────┘  (placa → centro de
 3. **Saldos SAP**: solo por RPA sobre **GR55** (grupo `ZFM1`, centro gestor 25000000–29000000); no hay carga manual.
 4. **Cálculo**:
    - *Gastos de viaje* = todos los conceptos excepto `PEAJES EN EFECTIVOS`; *Peajes* = solo `PEAJES EN EFECTIVOS`.
-   - BD gastos / BD peajes: suma por placa + tercero, con su centro de costo.
-   - SAP1 / SAP2: estructura FV50 (cuenta mayor, texto y dh vacíos, valor, saldo, diferencia, V7, CC, 222222222, tercero).
-   - DIFERENCIAS: CC cuyo gasto total supera el disponible.
-   - CADI: emisor que también se legaliza en la misma cuenta, con sobrante suficiente (saldo − su propio gasto), sin dejarlo en negativo.
+   - BD gastos / BD peajes: una fila por legalización (manifiesto sin cero inicial, gasto total, tercero, fecha y código de legalización, placa, centro de costo).
+   - SAP1 / SAP2: suma por placa + tercero en estructura FV50 (cuenta mayor, texto y dh vacíos, valor, saldo, diferencia, Pedir vacía, V7, CC, 222222222, tercero).
+   - CADI: traslados (emisor que también se legaliza en la misma cuenta, con sobrante suficiente, sin dejarlo en negativo) junto con la diferencia del CC receptor (tercero, valor, saldo, diferencia). Un faltante sin emisor queda como fila con emisor vacío.
    - REGISTRO: SAP1 + SAP2 sin columnas auxiliares, en lotes de 4 para FV50.
 
 ## Cuentas

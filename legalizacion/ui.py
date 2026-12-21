@@ -18,9 +18,10 @@ from .api_client import LegalizacionApi
 from .config import FIELDS, ROOT, is_configured, read_env, settings, write_env
 
 STATE_FILE = ROOT / ".ui_state.json"
-MONEY_COLUMNS = {"valor", "saldo_sap", "diferencia", "total_gasto", "importe", "faltante_cc"}
-TOTAL_COLUMNS = ("valor", "importe", "total_gasto")
-NEGATIVE_COLUMNS = ("diferencia",)
+MONEY_COLUMNS = {"valor", "saldo_sap", "diferencia", "gasto_total", "importe", "valor_cc", "saldo_cc",
+                 "diferencia_cc"}
+TOTAL_COLUMNS = ("valor", "importe", "gasto_total")
+NEGATIVE_COLUMNS = ("diferencia", "diferencia_cc")
 
 
 def _load_state() -> dict:
@@ -38,6 +39,8 @@ def _save_state(state: dict) -> None:
 
 
 def _money(v) -> str:
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
     try:
         return f"{float(v):,.0f}".replace(",", ".")
     except (TypeError, ValueError):
@@ -85,7 +88,7 @@ class TableView(ctk.CTkFrame):
         for c in cols:
             self.tree.heading(c, text=c)
             anchor = "e" if c in MONEY_COLUMNS else "w"
-            width = 260 if c in ("tercero", "alerta") else 110
+            width = 260 if c in ("tercero", "alerta", "tercero_cc", "observacion") else 110
             self.tree.column(c, width=width, anchor=anchor, stretch=c in ("tercero", "alerta"))
         neg_cols = [c for c in NEGATIVE_COLUMNS if c in cols]
         for i, row in enumerate(self.df.itertuples(index=False)):
@@ -140,7 +143,7 @@ class TableView(ctk.CTkFrame):
 
 
 class App(ctk.CTk):
-    TABS = ["BD gastos", "SAP1", "BD peajes", "SAP2", "DIFERENCIAS", "CADI", "REGISTRO", "ALERTAS"]
+    TABS = ["BD gastos", "SAP1", "BD peajes", "SAP2", "CADI", "REGISTRO", "ALERTAS"]
 
     def __init__(self):
         super().__init__()
